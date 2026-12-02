@@ -281,6 +281,7 @@
     });
     renderArticle();
     $("reader").hidden = false;
+    drawWaveform(null, false); // the canvas only has size now — paint the idle pattern (OD-1 D2)
     setAutoFollow(true, true);
     safeScrollIntoView($("reader"), "start");
     updateProgress();
@@ -4027,7 +4028,23 @@
     if (!ctx || ctx.state !== "running" || typeof ctx.createMediaElementSource !== "function") return;
     try {
       var src = ctx.createMediaElementSource(a);
-      src.connect(ctx.destination);
+      // OD-1 D2: the visualizer's AnalyserNode rides ADDITIVELY between
+      // the source and the destination — src → analyser → destination.
+      // If the analyser cannot be created or wired (very old browsers),
+      // the fallback is the unchanged v1.4.8 direct connect; the discon-
+      // nect-before-fallback guard ensures the element is never left
+      // routed to an analyser with no path to the destination, which
+      // would play silence.
+      var analyserWired = false;
+      try {
+        var an = getAnalyserNode(ctx);
+        src.connect(an);
+        an.connect(ctx.destination);
+        analyserWired = true;
+      } catch (e2) {
+        if (analyserWired) { try { src.disconnect(); } catch (e3) {} }
+      }
+      if (!analyserWired) src.connect(ctx.destination);
       a._auralisRouted = true;
     } catch (e) { /* one source per element: a second call throws; the flag above normally prevents it */ }
   }
@@ -4047,6 +4064,147 @@
       hideToast();
       return Promise.resolve();
     } catch (e) { return Promise.reject(e); }
+  }
+  // ---- OD-1 D2: live waveform visualizer -------------------------------
+  // A canvas bar strip above the player controls, fed by the AnalyserNode
+  // tapped additively in routeAudioElement(). Every entry point is
+  // guarded: the strip may fail to draw (jsdom has no canvas, very old
+  // browsers no rAF) but playback must never notice — nothing here can
+  // throw out of playAudioElement's call path.
+  var WAVEFORM_BARS = 48;
+  var analyserNode = null;        // created exactly once, shared by every routed element
+  var waveformRaf = 0;
+  var waveformPal = null;
+  var waveformResizeTimer = 0;
+
+  function getAnalyserNode(ctx) {
+    if (analyserNode) return analyserNode;
+    // fftSize 256 = 128 bins: plenty of resolution for a bar strip of
+    // speech energy and cheap to read once per frame.
+    analyserNode = ctx.createAnalyser();
+    analyserNode.fftSize = 256;
+    analyserNode.smoothingTimeConstant = 0.82;
+    return analyserNode;
+  }
+
+  function waveformReducedMotion() {
+    try {
+      return !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+    } catch (e) { return false; }
+  }
+
+  // Shell tokens are constant for the life of the page (Reader themes
+  // scope their own variables), so the palette is read once.
+  function waveformPalette() {
+    try {
+      var cs = getComputedStyle(document.documentElement);
+      var tok = function (name, fallback) { return (cs.getPropertyValue(name) || fallback).trim(); };
+      return {
+        goldDeep: tok("--gold-deep", "#A98A4B"),
+        gold: tok("--gold", "#C9A96A"),
+        goldBright: tok("--gold-bright", "#E3C98F"),
+        idle: tok("--muted-dark", "#6E6758")
+      };
+    } catch (e) {
+      return { goldDeep: "#A98A4B", gold: "#C9A96A", goldBright: "#E3C98F", idle: "#6E6758" };
+    }
+  }
+
+  // Voice energy lives in the lower part of the spectrum; the upper bins
+  // are near-silent hiss, so only the first 60% drives bars. Pure: data
+  // in, normalized 0–1 per bar out.
+  function waveformBarValues(data, barCount) {
+    var usable = Math.floor(data.length * 0.6);
+    var step = usable / barCount;
+    var values = new Array(barCount);
+    for (var i = 0; i < barCount; i++) {
+      var sum = 0, n = 0;
+      for (var j = Math.floor(i * step); j < Math.floor((i + 1) * step) && j < usable; j++) { sum += data[j]; n++; }
+      values[i] = n ? Math.min(1, (sum / n / 255) * 1.5) : 0; // 1.5: speech RMS sits well below its peaks
+    }
+    return values;
+  }
+
+  // One frame. values === null renders the calm idle pattern (short
+  // subdued bars) — also the reduced-motion static element and the
+  // jsdom/no-canvas no-op target.
+  function drawWaveform(values, active) {
+    var cv = $("waveformCanvas");
+    if (!cv) return;
+    try { cv.classList.toggle("is-active", !!active); } catch (e2) {}
+    var g = cv.getContext && cv.getContext("2d");
+    if (!g) return;
+    var w = cv.clientWidth, h = cv.clientHeight;
+    if (!w || !h) return;
+    var dpr = window.devicePixelRatio || 1;
+    var pw = Math.round(w * dpr), ph = Math.round(h * dpr);
+    if (cv.width !== pw || cv.height !== ph) { cv.width = pw; cv.height = ph; }
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    g.clearRect(0, 0, w, h);
+    var gap = Math.max(2, (w / WAVEFORM_BARS) * 0.28);
+    var barW = Math.max(1, (w - gap * (WAVEFORM_BARS - 1)) / WAVEFORM_BARS);
+    var minH = h * 0.12; // idle bars stay visible, never vanish
+    if (active) {
+      var pal = waveformPal || (waveformPal = waveformPalette());
+      var grad = g.createLinearGradient(0, 0, w, 0);
+      grad.addColorStop(0, pal.goldDeep);
+      grad.addColorStop(0.5, pal.gold);
+      grad.addColorStop(1, pal.goldBright);
+      g.fillStyle = grad;
+    } else {
+      g.fillStyle = (waveformPal || (waveformPal = waveformPalette())).idle;
+      g.globalAlpha = 0.45;
+    }
+    for (var i = 0; i < WAVEFORM_BARS; i++) {
+      var v = values && values.length === WAVEFORM_BARS ? Math.max(minH / h, values[i]) : minH / h;
+      var bh = v * (h - 6);
+      g.fillRect(i * (barW + gap), (h - bh) / 2, barW, bh); // symmetric about the midline
+    }
+    g.globalAlpha = 1;
+  }
+
+  function waveformFrame() {
+    waveformRaf = 0;
+    try {
+      var playing = !!(state.playing && !state.paused);
+      var values = null;
+      // No data paths — pre-tap autoplay (context not running), jsdom,
+      // analyser somehow missing — all land on the calm idle pattern.
+      if (playing && analyserNode && analyserNode.context.state === "running") {
+        var data = new Uint8Array(analyserNode.frequencyBinCount);
+        analyserNode.getByteFrequencyData(data);
+        values = waveformBarValues(data, WAVEFORM_BARS);
+      }
+      drawWaveform(values, playing && !!values);
+      if (playing) waveformRaf = requestAnimationFrame(waveformFrame);
+    } catch (e) { waveformRaf = 0; } // a broken frame must never spin or take the page down
+  }
+
+  // Start/stop hook, called from setPlayButton on every playback
+  // transition. Reduced motion: draw the static pattern once, never loop.
+  function setWaveformRunning(on) {
+    try {
+      if (waveformReducedMotion()) { drawWaveform(null, false); return; }
+      if (on) {
+        if (!waveformRaf) waveformRaf = requestAnimationFrame(waveformFrame);
+      } else if (waveformRaf) {
+        cancelAnimationFrame(waveformRaf);
+        waveformRaf = 0;
+        drawWaveform(null, false);
+      }
+    } catch (e) {}
+  }
+
+  function initWaveform() {
+    try {
+      drawWaveform(null, false);
+      window.addEventListener("resize", function () {
+        clearTimeout(waveformResizeTimer);
+        waveformResizeTimer = setTimeout(function () {
+          try { if (!(state.playing && !state.paused)) drawWaveform(null, false); } catch (e) {}
+        }, 150);
+      });
+    } catch (e) {}
   }
   // v1.5.0: Trim silence toggle (default ON). Kitten speaks with
   // natural phrase pauses and each chunk carries leading/trailing
@@ -4580,6 +4738,7 @@
     var b = $("playPauseBtn"); if (b) b.textContent = label;
     var bb = $("playPauseBtnBottom"); if (bb) bb.textContent = label;
     syncBottomBar(); // keeps the "Reading with …" line true while playing
+    setWaveformRunning(!!playing); // OD-1 D2: start/stop the visualizer with playback
   }
   function setPlayButtonLabel(text) {
     var b = $("playPauseBtn"); if (b) b.textContent = text;
@@ -5693,6 +5852,7 @@
     renderApps();
     renderProviderForm();
     wireXFeedAndBrowse(); // v1.6.0: X feed + Browse sections
+    initWaveform(); // OD-1 D2: draw the idle waveform pattern once the player is laid out
 
     // Restore saved voice prefs.
     var savedVoice = storeGet(LS.voice, {}) || {};
